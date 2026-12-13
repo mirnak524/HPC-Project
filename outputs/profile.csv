@@ -1,0 +1,15 @@
+section,name,seconds_per_replicate,percent_or_throughput
+stage,parent selection,0.00347,0.4
+stage,gamete bit draws (RNG),0.15643,19.8
+stage,genotype gather + copy,0.18092,22.9
+stage,statistics,0.45011,56.9
+scaling_N,125,0.10102,30935647
+scaling_N,250,0.18878,33107198
+scaling_N,500,0.39584,31578543
+scaling_N,1000,0.79871,31300644
+scaling_N,2000,1.61233,31011076
+scaling_L,125,0.07999,39065528
+scaling_L,250,0.18623,33560579
+scaling_L,500,0.39816,31394805
+scaling_L,1000,0.81339,30735630
+scaling_L,2000,1.65567,30199204
