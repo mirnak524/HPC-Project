@@ -4,14 +4,19 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 from agents.proposer import propose
+from agents.critic import critique
 
 ROOT = Path(__file__).resolve().parent
 CONFIG = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
 
 LOG = ROOT / "experiments" / "log.jsonl"
 HISTORY = ROOT / "experiments" / "history.jsonl"
+BASELINE = ROOT / "baseline.py"
+PROFILE = ROOT / "outputs" / "profile.csv"
+
 VERIFY_TIMEOUT = CONFIG["verification"]["timeout_seconds"] + 15
 
 
@@ -66,63 +71,101 @@ def run(stage="numpy", target="genotype gather + copy"):
 
     existing = read_jsonl(LOG)
     stage_count = sum(r.get("stage") == stage for r in existing)
-
     remaining = budget - stage_count
 
     if remaining <= 0:
         print(f"Proposal budget exhausted for stage: {stage}")
         return
 
+    baseline_code = BASELINE.read_text(encoding="utf-8")
+    profile_data = PROFILE.read_text(encoding="utf-8")
+
     print(f"Stage: {stage}")
     print(f"Target: {target}")
     print(f"Remaining proposal budget: {remaining}")
 
     for attempt in range(remaining):
-        history = read_jsonl(HISTORY) + read_jsonl(LOG)
-
         print(f"\nProposal {attempt + 1}/{remaining}")
 
+        experiment_id = f"{stage}_{stage_count + attempt + 1:03d}"
+
         try:
+            # 1. Generate proposal
             response = propose(stage, target)
             proposal = response["proposal"]
-            usage = response["usage"]
+            proposer_usage = response["usage"]
 
-            candidate_name = f"{stage}_{stage_count + attempt + 1:03d}.py"
-            candidate_path = ROOT / "experiments" / candidate_name
-
+            candidate_path = ROOT / "experiments" / f"{experiment_id}.py"
             candidate_path.write_text(
                 proposal["new_code"],
                 encoding="utf-8"
             )
 
-            result = verify_candidate(candidate_path)
+            # 2. Ask critic to evaluate proposal
+            proposal_object = SimpleNamespace(**proposal)
 
-            speedup = result.get("speedup_vs_baseline", 0)
+            critic_response = critique(
+                proposal_object,
+                baseline_code,
+                profile_data
+            )
 
-            if not result.get("passed", False):
-                decision = "REJECTED_CORRECTNESS"
-            elif speedup < minimum_speedup:
-                decision = "NOT_ACCEPTED_BELOW_THRESHOLD"
+            critic_result = critic_response["critique"]
+            critic_usage = critic_response["usage"]
+
+            recommendation = critic_result["recommendation"]
+
+            print("Critic recommendation:", recommendation)
+
+            # 3. Only approved proposals reach the verifier
+            if recommendation != "APPROVE_FOR_VERIFICATION":
+                record = {
+                    "experiment_id": experiment_id,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "stage": stage,
+                    "target": target,
+                    "hypothesis": proposal["hypothesis"],
+                    "change_summary": proposal["change_summary"],
+                    "predicted_speedup": proposal["predicted_speedup"],
+                    "proposer_usage": proposer_usage,
+                    "critic": critic_result,
+                    "critic_usage": critic_usage,
+                    "verification": None,
+                    "decision": f"CRITIC_{recommendation}",
+                    "candidate_file": str(candidate_path.relative_to(ROOT))
+                }
+
             else:
-                decision = "PROVISIONAL_PASS_PENDING_REPEATED_BENCHMARK"
+                # 4. Verify correctness and measure initial speedup
+                result = verify_candidate(candidate_path)
+                speedup = result.get("speedup_vs_baseline", 0)
 
-            record = {
-                "experiment_id": candidate_path.stem,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "stage": stage,
-                "target": target,
-                "hypothesis": proposal["hypothesis"],
-                "change_summary": proposal["change_summary"],
-                "predicted_speedup": proposal["predicted_speedup"],
-                "usage": usage,
-                "verification": result,
-                "decision": decision,
-                "candidate_file": str(candidate_path.relative_to(ROOT))
-            }
+                if not result.get("passed", False):
+                    decision = "REJECTED_CORRECTNESS"
+                elif speedup < minimum_speedup:
+                    decision = "NOT_ACCEPTED_BELOW_THRESHOLD"
+                else:
+                    decision = "PROVISIONAL_PASS_PENDING_REPEATED_BENCHMARK"
+
+                record = {
+                    "experiment_id": experiment_id,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "stage": stage,
+                    "target": target,
+                    "hypothesis": proposal["hypothesis"],
+                    "change_summary": proposal["change_summary"],
+                    "predicted_speedup": proposal["predicted_speedup"],
+                    "proposer_usage": proposer_usage,
+                    "critic": critic_result,
+                    "critic_usage": critic_usage,
+                    "verification": result,
+                    "decision": decision,
+                    "candidate_file": str(candidate_path.relative_to(ROOT))
+                }
 
         except Exception as e:
             record = {
-                "experiment_id": f"{stage}_{stage_count + attempt + 1:03d}",
+                "experiment_id": experiment_id,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "stage": stage,
                 "target": target,
@@ -134,10 +177,13 @@ def run(stage="numpy", target="genotype gather + copy"):
 
         print("Decision:", record["decision"])
 
-        if "verification" in record:
-            print("Speedup:", record["verification"].get(
-                "speedup_vs_baseline", "unavailable"
-            ))
+        if record.get("verification") is not None:
+            print(
+                "Speedup:",
+                record["verification"].get(
+                    "speedup_vs_baseline", "unavailable"
+                )
+            )
 
     print("\nExperiment loop finished.")
     print("Log:", LOG)
