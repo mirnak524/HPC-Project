@@ -53,7 +53,11 @@ def benchmark(ref, new):
     stages = {s: float(np.median([r["stages"][s] for r in runs["new"]]))
               for s in new.STAGES}
 
+    base_stages = {s: float(np.median([r["stages"][s] for r in runs["ref"]]))
+                   for s in ref.STAGES}
+
     return {
+        "baseline_stages": base_stages,
         "speedup_vs_baseline": float(np.median(sec["ref"]) / np.median(sec["new"])),
         "baseline_seconds": sec["ref"],
         "candidate_seconds": sec["new"],
@@ -106,6 +110,12 @@ if __name__ == "__main__":
                 "passed": False,
                 "reason": repr(e)
             }
+
+        if result["passed"]:
+            folder = PROJECT_ROOT / "outputs" / "benchmarks"
+            folder.mkdir(parents=True, exist_ok=True)
+            out = folder / (Path(sys.argv[2]).stem + ".json")
+            out.write_text(json.dumps(result), encoding="utf-8")
 
         print("RESULT " + json.dumps(result))
 

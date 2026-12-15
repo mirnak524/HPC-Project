@@ -9,8 +9,9 @@ import json
 import time
 from pathlib import Path
 
+import matplotlib.pyplot as plt
 import pandas as pd
-from shiny import reactive, render, ui
+from shiny import reactive, render, ui, req, App
 
 import status
 
@@ -118,13 +119,80 @@ def details():
 # Graphs
 
 ```{python}
-#| title: Performance
-# To add a graph, define one like this (matplotlib):
-#
-# @render.plot
-# def speedup():
-#     import matplotlib.pyplot as plt
-#     values = [row(r)[4] for r in records()]
-#     plt.plot(pd.to_numeric(pd.Series(values), errors="coerce"), "o")
-ui.p("No graphs added yet.")
+BENCH = ROOT / "outputs" / "benchmarks"
+
+
+@reactive.poll(lambda: mtime(*sorted(BENCH.glob("*.json"))), 2)
+def benches():
+    found = {}
+    for path in sorted(BENCH.glob("*.json"), key=lambda p: p.stat().st_mtime):
+        try:
+            found[path.stem] = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:  # still being written
+            pass
+    return found
+
+
+def chosen():
+    data = benches()
+    req(data, input.pick() in data)
+    return data[input.pick()]
+```
+
+## Row {height=12%}
+
+```{python}
+@render.ui
+def chooser():
+    names = list(benches())
+    if not names:
+        return ui.p("No benchmarks yet. Run the verifier or loop.py.")
+    return ui.input_select("pick", "Compare baseline with", names, selected=names[-1])
+```
+
+## Row
+
+```{python}
+#| title: Total runtime (bar = median, dots = each run)
+@render.plot
+def runtime():
+    r = chosen()
+    fig, ax = plt.subplots()
+    for x, key in enumerate(("baseline_seconds", "candidate_seconds")):
+        ax.bar(x, pd.Series(r[key]).median(), color=("0.6", "C0")[x])
+        ax.plot([x] * len(r[key]), r[key], "k.")
+    ax.set_xticks([0, 1], ["Baseline", input.pick()])
+    ax.set_ylabel("seconds")
+    return fig
+```
+
+```{python}
+#| title: Time by simulation stage
+@render.plot
+def stage_times():
+    r = chosen()
+    df = pd.DataFrame({"Baseline": r["baseline_stages"], input.pick(): r["stages"]})
+    ax = df.plot.barh(color=["0.6", "C0"])
+    ax.invert_yaxis()
+    ax.set_xlabel("seconds (median)")
+    return ax.figure
+```
+
+## Row
+
+```{python}
+#| title: Speedup of every benchmarked candidate
+@render.plot
+def speedups():
+    data = benches()
+    req(data)
+    fig, ax = plt.subplots()
+    ax.plot(list(data), [r["speedup_vs_baseline"] for r in data.values()], "o")
+    ax.axhline(1.0, color="0.5", label="baseline")
+    limit = json.loads((ROOT / "config.json").read_text())["optimization"]["minimum_speedup"]
+    ax.axhline(limit, color="C3", ls="--", label="acceptance threshold")
+    ax.set_ylabel("speedup")
+    ax.tick_params(axis="x", rotation=30)
+    ax.legend()
+    return fig
 ```

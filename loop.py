@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import status
+import time
 
 from agents.proposer import propose
 from agents.critic import critique
@@ -70,7 +71,14 @@ def run(stage="numpy", target="genotype gather + copy"):
     minimum_speedup = CONFIG["optimization"]["minimum_speedup"]
 
     existing = read_jsonl(LOG)
-    stage_count = sum(r.get("stage") == stage for r in existing)
+
+    # API and infrastructure errors do not consume proposal budget.
+    stage_count = sum(
+        r.get("stage") == stage
+        and r.get("decision") not in ("ERROR", "API_ERROR")
+        for r in existing
+    )
+
     remaining = budget - stage_count
 
     if remaining <= 0:
@@ -87,13 +95,24 @@ def run(stage="numpy", target="genotype gather + copy"):
     for attempt in range(remaining):
         print(f"\nProposal {attempt + 1}/{remaining}")
 
-        experiment_id = f"{stage}_{stage_count + attempt + 1:03d}"
+        all_ids = [
+            r.get("experiment_id", "")
+            for r in existing
+            if r.get("stage") == stage
+        ]
+
+        next_id = max(
+            [int(x.split("_")[-1]) for x in all_ids if x.split("_")[-1].isdigit()]
+            or [0]
+        ) + 1
+
+        experiment_id = f"{stage}_{next_id + attempt:03d}"
 
         try:
             # 1. Generate proposal
             status.start(experiment_id)
             status.update("Proposer", "Running")
-            response = propose(stage, target)
+            response = retry_ai_call(propose, stage, target)
             proposal = response["proposal"]
             proposer_usage = response["usage"]
 
@@ -107,7 +126,8 @@ def run(stage="numpy", target="genotype gather + copy"):
 
             # 2. Ask critic to evaluate proposal
             status.update("Critic", "Running")
-            critic_response = critique(
+            critic_response = retry_ai_call(
+                critique,
                 proposal,
                 baseline_code,
                 profile_data
@@ -161,35 +181,59 @@ def run(stage="numpy", target="genotype gather + copy"):
                 "candidate_file": str(candidate_path.relative_to(ROOT))
             }
 
+            append_jsonl(LOG, record)
+
         except KeyboardInterrupt:
             status.fail_running("Stopped by user")
             raise
 
         except Exception as e:
-            status.fail_running(repr(e))
+            error_text = repr(e)
+
+            is_api_error = any(
+                term in error_text.lower()
+                for term in (
+                    "503", "unavailable", "resource_exhausted",
+                    "429", "service unavailable", "too many requests"
+                )
+            )
+
+            status.fail_running(error_text)
+
             record = {
                 "experiment_id": experiment_id,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "stage": stage,
                 "target": target,
-                "decision": "ERROR",
-                "reason": repr(e)
+                "decision": "API_ERROR" if is_api_error else "ERROR",
+                "reason": error_text,
             }
 
-        append_jsonl(LOG, record)
-
-        print("Decision:", record["decision"])
-
-        if record.get("verification") is not None:
-            print(
-                "Speedup:",
-                record["verification"].get(
-                    "speedup_vs_baseline", "unavailable"
-                )
-            )
+            append_jsonl(LOG, record)
 
     print("\nExperiment loop finished.")
     print("Log:", LOG)
+
+
+def retry_ai_call(function, *args, retries=3):
+    for attempt in range(retries):
+        try:
+            return function(*args)
+        except Exception as e:
+            error_text = repr(e).lower()
+
+            temporary_error = any(
+                term in error_text
+                for term in ("503", "unavailable", "429",
+                             "resource_exhausted", "500", "502")
+            )
+
+            if not temporary_error or attempt == retries - 1:
+                raise
+
+            delay = 5 * (2 ** attempt)
+            print(f"Temporary AI API error. Retrying in {delay}s...")
+            time.sleep(delay)
 
 
 if __name__ == "__main__":

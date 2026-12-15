@@ -34,4 +34,4 @@ def ask(system, prompt, schema, retries=3):
         except Exception:
             if attempt == retries - 1:
                 raise
-            time.sleep(2 ** attempt)
+            time.sleep(5 * (2 ** attempt))

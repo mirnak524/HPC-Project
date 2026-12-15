@@ -1,4 +1,5 @@
 def simulate(sizes, counts, rep, exp, s=0.0, del_counts=None, timers=None):
+    """sizes[t] = population size at generation t; sizes[0] matches counts."""
     key = (exp, rep)
     L_neu, k = counts.shape
     full = counts
@@ -9,8 +10,6 @@ def simulate(sizes, counts, rep, exp, s=0.0, del_counts=None, timers=None):
     L = len(full)
     geno = init_geno(full, key)
     assert geno.shape[0] == sizes[0], "sizes[0] must match the initial counts"
-    cols = np.arange(L)[None, :]
-    cols2 = 2 * cols
     G = len(sizes) - 1
     H, A, Q = np.empty(G + 1), np.empty(G + 1), np.empty(G + 1)
     H[0], A[0], Q[0] = stats(geno, k, L_neu)
@@ -22,8 +21,10 @@ def simulate(sizes, counts, rep, exp, s=0.0, del_counts=None, timers=None):
         t1 = pc()
         b1, b2 = gamete_bits(Nt, L, t, key)
         t2 = pc()
-        geno_2d = geno.reshape(-1, L * 2)
-        geno = np.stack((geno_2d[p1[:, None], cols2 + b1], geno_2d[p2[:, None], cols2 + b2]), axis=2)
+        next_geno = np.empty((Nt, L, 2), dtype=geno.dtype)
+        next_geno[:, :, 0] = np.take_along_axis(geno[p1], b1[..., None].astype(np.intp), axis=2).reshape(Nt, L)
+        next_geno[:, :, 1] = np.take_along_axis(geno[p2], b2[..., None].astype(np.intp), axis=2).reshape(Nt, L)
+        geno = next_geno
         t3 = pc()
         H[t], A[t], Q[t] = stats(geno, k, L_neu)
         t4 = pc()
