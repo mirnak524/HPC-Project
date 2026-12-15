@@ -13,8 +13,10 @@ import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BASELINE_PATH = PROJECT_ROOT / "baseline.py"
+CONFIG = json.loads((PROJECT_ROOT / "config.json").read_text(encoding="utf-8"))
 
-VERIFY_TIMEOUT = 60  # seconds
+VERIFY_TIMEOUT = CONFIG["verification"]["timeout_seconds"]
+REPETITIONS = CONFIG["optimization"]["benchmark_repetitions"]
 
 PROTECTED = (
     "check_philox", "check_exact", "check_selection",
@@ -34,6 +36,29 @@ def load(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+def benchmark(ref, new):
+    """Alternate baseline and candidate timings, then compare medians."""
+    work = dict(N=500, L=500, G=100, R=2)
+    modules = {"ref": ref, "new": new}
+    runs = {"ref": [], "new": []}
+
+    for i in range(REPETITIONS):
+        # swap who goes first so slow drift affects both sides
+        order = ("ref", "new") if i % 2 == 0 else ("new", "ref")
+        for name in order:
+            runs[name].append(modules[name].time_config(**work, repeats=1))
+
+    sec = {n: [r["sec"] for r in rs] for n, rs in runs.items()}
+    stages = {s: float(np.median([r["stages"][s] for r in runs["new"]]))
+              for s in new.STAGES}
+
+    return {
+        "speedup_vs_baseline": float(np.median(sec["ref"]) / np.median(sec["new"])),
+        "baseline_seconds": sec["ref"],
+        "candidate_seconds": sec["new"],
+        "stages": stages
+    }
 
 def verify(path):
     ref, new = load("ref"), load("new")
@@ -69,10 +94,7 @@ def verify(path):
         for name, x, y in zip(("H", "A", "Q", "geno"), a, b):
             assert np.array_equal(x, y), f"exact mismatch in {name}"
 
-    work = dict(N=500, L=500, G=100, R=2)
-    t_ref, t_new = ref.time_config(**work), new.time_config(**work)
-    return {"passed": True, "speedup_vs_baseline": t_ref["sec"] / t_new["sec"],
-            "stages": t_new["stages"]}
+    return {"passed": True, **benchmark(ref, new)}
 
 if __name__ == "__main__":
 
@@ -111,7 +133,7 @@ if __name__ == "__main__":
                     print(process.stderr)
 
         except subprocess.TimeoutExpired:
-            print(json.dumps({
+            print("RESULT " + json.dumps({
                 "passed": False,
                 "reason": f"Verification timed out after {VERIFY_TIMEOUT} seconds"
             }))

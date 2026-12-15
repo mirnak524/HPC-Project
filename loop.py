@@ -1,10 +1,10 @@
-
 import json
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
+
+import status
 
 from agents.proposer import propose
 from agents.critic import critique
@@ -91,6 +91,8 @@ def run(stage="numpy", target="genotype gather + copy"):
 
         try:
             # 1. Generate proposal
+            status.start(experiment_id)
+            status.update("Proposer", "Running")
             response = propose(stage, target)
             proposal = response["proposal"]
             proposer_usage = response["usage"]
@@ -101,11 +103,12 @@ def run(stage="numpy", target="genotype gather + copy"):
                 encoding="utf-8"
             )
 
-            # 2. Ask critic to evaluate proposal
-            proposal_object = SimpleNamespace(**proposal)
+            status.update("Proposer", "Completed", proposal["change_summary"])
 
+            # 2. Ask critic to evaluate proposal
+            status.update("Critic", "Running")
             critic_response = critique(
-                proposal_object,
+                proposal,
                 baseline_code,
                 profile_data
             )
@@ -116,27 +119,17 @@ def run(stage="numpy", target="genotype gather + copy"):
             recommendation = critic_result["recommendation"]
 
             print("Critic recommendation:", recommendation)
+            status.update("Critic", "Completed",
+                          f"{recommendation}, confidence {critic_result['confidence']:.2f}")
 
             # 3. Only approved proposals reach the verifier
             if recommendation != "APPROVE_FOR_VERIFICATION":
-                record = {
-                    "experiment_id": experiment_id,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "stage": stage,
-                    "target": target,
-                    "hypothesis": proposal["hypothesis"],
-                    "change_summary": proposal["change_summary"],
-                    "predicted_speedup": proposal["predicted_speedup"],
-                    "proposer_usage": proposer_usage,
-                    "critic": critic_result,
-                    "critic_usage": critic_usage,
-                    "verification": None,
-                    "decision": f"CRITIC_{recommendation}",
-                    "candidate_file": str(candidate_path.relative_to(ROOT))
-                }
-
+                result = None
+                status.update("Verifier", "Skipped", "Critic did not approve")
+                decision = f"CRITIC_{recommendation}"
             else:
-                # 4. Verify correctness and measure initial speedup
+                # 4. Verify correctness and measure speedup
+                status.update("Verifier", "Running", "Correctness and benchmark checks")
                 result = verify_candidate(candidate_path)
                 speedup = result.get("speedup_vs_baseline", 0)
 
@@ -147,23 +140,33 @@ def run(stage="numpy", target="genotype gather + copy"):
                 else:
                     decision = "PROVISIONAL_PASS_PENDING_REPEATED_BENCHMARK"
 
-                record = {
-                    "experiment_id": experiment_id,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                    "stage": stage,
-                    "target": target,
-                    "hypothesis": proposal["hypothesis"],
-                    "change_summary": proposal["change_summary"],
-                    "predicted_speedup": proposal["predicted_speedup"],
-                    "proposer_usage": proposer_usage,
-                    "critic": critic_result,
-                    "critic_usage": critic_usage,
-                    "verification": result,
-                    "decision": decision,
-                    "candidate_file": str(candidate_path.relative_to(ROOT))
-                }
+                if result.get("passed", False):
+                    status.update("Verifier", "Completed", f"{decision}, {speedup:.3f}x")
+                else:
+                    status.update("Verifier", "Failed", result.get("reason", ""))
+
+            record = {
+                "experiment_id": experiment_id,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "stage": stage,
+                "target": target,
+                "hypothesis": proposal["hypothesis"],
+                "change_summary": proposal["change_summary"],
+                "predicted_speedup": proposal["predicted_speedup"],
+                "proposer_usage": proposer_usage,
+                "critic": critic_result,
+                "critic_usage": critic_usage,
+                "verification": result,
+                "decision": decision,
+                "candidate_file": str(candidate_path.relative_to(ROOT))
+            }
+
+        except KeyboardInterrupt:
+            status.fail_running("Stopped by user")
+            raise
 
         except Exception as e:
+            status.fail_running(repr(e))
             record = {
                 "experiment_id": experiment_id,
                 "timestamp": datetime.now(timezone.utc).isoformat(),

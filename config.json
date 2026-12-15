@@ -1,4 +1,3 @@
-
 {
   "project": {
     "name": "AI-Assisted HPC Population Genetics Optimization",
@@ -7,14 +6,14 @@
   "optimization": {
     "minimum_speedup": 1.02,
     "target_speedup": 1.10,
-    "benchmark_repetitions": 3,
-    "max_proposals_per_stage": 5,
+    "benchmark_repetitions": 5,
+    "max_proposals_per_stage": 10,
     "max_repair_attempts": 1
   },
   "verification": {
     "exact_mode": true,
     "statistical_mode": false,
-    "timeout_seconds": 60,
+    "timeout_seconds": 180,
     "require_scientific_validation": true,
     "require_golden_match": true
   },
