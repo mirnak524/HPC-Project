@@ -1,0 +1,3 @@
+version,optimization,correctness,runtime,speedup,decision
+T0,Original baseline,PASS,...,1.00,BASELINE
+T1,AI proposed optimization,PENDING,...,...,PENDING

@@ -1,0 +1,56 @@
+
+{
+  "project": {
+    "name": "AI-Assisted HPC Population Genetics Optimization",
+    "model": "gemini-3.5-flash-lite"
+  },
+  "optimization": {
+    "minimum_speedup": 1.02,
+    "target_speedup": 1.10,
+    "benchmark_repetitions": 3,
+    "max_proposals_per_stage": 5,
+    "max_repair_attempts": 1
+  },
+  "verification": {
+    "exact_mode": true,
+    "statistical_mode": false,
+    "timeout_seconds": 60,
+    "require_scientific_validation": true,
+    "require_golden_match": true
+  },
+  "stages": {
+    "numpy": {
+      "enabled": true,
+      "gate": "exact",
+      "allowed_techniques": [
+        "NumPy vectorization",
+        "temporary array reduction",
+        "memory allocation reduction"
+      ]
+    },
+    "algorithmic": {
+      "enabled": false,
+      "gate": "statistical",
+      "allowed_techniques": [
+        "algorithm restructuring",
+        "mathematically equivalent computation"
+      ]
+    },
+    "numba": {
+      "enabled": false,
+      "gate": "exact",
+      "allowed_techniques": [
+        "Numba compilation",
+        "compiled loops"
+      ]
+    },
+    "gpu": {
+      "enabled": false,
+      "gate": "statistical",
+      "allowed_techniques": [
+        "GPU array operations",
+        "parallel computation"
+      ]
+    }
+  }
+}
