@@ -7,7 +7,7 @@
     "minimum_speedup": 1.02,
     "target_speedup": 1.10,
     "benchmark_repetitions": 5,
-    "max_proposals_per_stage": 6,
+    "max_proposals_per_stage": 10,
     "max_repair_attempts": 1
   },
   "verification": {
@@ -28,7 +28,7 @@
       ]
     },
     "algorithmic": {
-      "enabled": false,
+      "enabled": true,
       "gate": "statistical",
       "allowed_techniques": [
         "algorithm restructuring",

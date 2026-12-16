@@ -36,13 +36,23 @@ def append_jsonl(path, record):
         f.write(json.dumps(record) + "\n")
 
 
-def verify_candidate(candidate_path):
-    result = subprocess.run(
-        [
+def verify_candidate(candidate_path, stage="numpy"):
+    if stage == "algorithmic":
+        command = [
+            sys.executable,
+            str(ROOT / "agents" / "verifier.py"),
+            "--stat-worker",
+            str(candidate_path)
+        ]
+    else:
+        command = [
             sys.executable,
             str(ROOT / "agents" / "verifier.py"),
             str(candidate_path)
-        ],
+        ]
+
+    result = subprocess.run(
+        command,
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -56,13 +66,23 @@ def verify_candidate(candidate_path):
     return {
         "passed": False,
         "reason": "Verifier did not return a RESULT line",
+        "returncode": result.returncode,
         "stdout": result.stdout[-2000:],
         "stderr": result.stderr[-2000:]
     }
 
 
-def run(stage="numpy", target="genotype gather + copy"):
+def run(stage="numpy", target=None):
     stage_config = CONFIG["stages"][stage]
+
+    if target is None:
+        if stage == "algorithmic":
+            target = "neutral allele-count simulation"
+        elif stage == "numpy":
+            target = "statistics (stats function)"
+
+    if stage not in ("numpy", "algorithmic"):
+        raise ValueError(f"Unsupported stage: {stage}")
 
     if not stage_config["enabled"]:
         raise ValueError(f"Stage {stage!r} is disabled.")
@@ -125,12 +145,8 @@ def run(stage="numpy", target="genotype gather + copy"):
             status.update("Proposer", "Completed", proposal["change_summary"])
 
             # 2. Ask critic to evaluate proposal
-            status.update("Critic", "Running")
             critic_response = retry_ai_call(
-                critique,
-                proposal,
-                baseline_code,
-                profile_data
+                critique, proposal, baseline_code, profile_data, stage
             )
 
             critic_result = critic_response["critique"]
@@ -150,7 +166,7 @@ def run(stage="numpy", target="genotype gather + copy"):
             else:
                 # 4. Verify correctness and measure speedup
                 status.update("Verifier", "Running", "Correctness and benchmark checks")
-                result = verify_candidate(candidate_path)
+                result = verify_candidate(candidate_path, stage)
                 speedup = result.get("speedup_vs_baseline", 0)
 
                 if not result.get("passed", False):
@@ -237,4 +253,6 @@ def retry_ai_call(function, *args, retries=3):
 
 
 if __name__ == "__main__":
-    run()
+    selected_stage = sys.argv[1] if len(sys.argv) > 1 else "numpy"
+    selected_target = sys.argv[2] if len(sys.argv) > 2 else None
+    run(selected_stage, selected_target)

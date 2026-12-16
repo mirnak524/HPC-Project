@@ -64,6 +64,197 @@ def benchmark(ref, new):
         "stages": stages
     }
 
+def benchmark_statistical(ref, new):
+    """Benchmark individual-based versus allele-count simulation."""
+
+    import time
+
+    N, L, k, G, R = 500, 500, 10, 100, 2
+
+    counts = ref.make_counts(
+        L, N, k, np.random.default_rng(54321)
+    )
+
+    sizes = np.full(G + 1, N, dtype=int)
+
+    runs = {"baseline": [], "candidate": []}
+
+    for i in range(REPETITIONS):
+
+        order = (
+            ("baseline", "candidate")
+            if i % 2 == 0
+            else ("candidate", "baseline")
+        )
+
+        for name in order:
+            start = time.perf_counter()
+
+            if name == "baseline":
+                for rep in range(R):
+                    ref.simulate(sizes, counts, rep, exp=314)
+            else:
+                for rep in range(R):
+                    new.simulate_neutral_counts(
+                        sizes, counts, rep, exp=314
+                    )
+
+            runs[name].append(time.perf_counter() - start)
+
+    baseline_median = float(np.median(runs["baseline"]))
+    candidate_median = float(np.median(runs["candidate"]))
+
+    return {
+        "workload": {
+            "N": N, "L": L, "k": k, "G": G, "R": R
+        },
+        "baseline_seconds": runs["baseline"],
+        "candidate_seconds": runs["candidate"],
+        "baseline_median": baseline_median,
+        "candidate_median": candidate_median,
+        "speedup_vs_baseline": (
+            baseline_median / candidate_median
+        )
+    }
+
+def verify_statistical(path):
+    """Compare neutral allele-count simulation against the individual model."""
+    ref, new = load("ref_stat"), load("new_stat")
+    candidate_path = Path(path).resolve()
+
+    if not candidate_path.is_file():
+        raise FileNotFoundError(f"Candidate file not found: {candidate_path}")
+
+    source = candidate_path.read_text(encoding="utf-8")
+    exec(compile(source, str(candidate_path), "exec"), new.__dict__)
+
+    assert hasattr(new, "simulate_neutral_counts"), (
+        "Candidate must define simulate_neutral_counts"
+    )
+
+    # Pilot workload: neutral population with a bottleneck.
+    N, L, k, G, R = 40, 100, 5, 40, 200
+    counts = ref.make_counts(L, N, k, np.random.default_rng(12345))
+    sizes = ref.bottleneck_sizes(N, G, 8, 8, 3)
+
+    # Individual-based reference.
+    reference = [
+        ref.simulate(sizes, counts, r, exp=314)[:2]
+        for r in range(R)
+    ]
+    H_ref = np.array([x[0] for x in reference])
+    A_ref = np.array([x[1] for x in reference])
+
+    # New allele-count implementation.
+    candidate = [
+        new.simulate_neutral_counts(sizes, counts, r, exp=314)
+        for r in range(R)
+    ]
+    H_new = np.array([x[0] for x in candidate])
+    A_new = np.array([x[1] for x in candidate])
+    histories = np.array([x[2] for x in candidate])
+
+    expected_shape = (R, G + 1, L, k)
+    assert histories.shape == expected_shape, (
+        f"Wrong history shape: {histories.shape}, expected {expected_shape}"
+    )
+
+    # Every locus must contain exactly 2*N_t gene copies.
+    totals = histories.sum(axis=3)
+    expected_totals = 2 * np.asarray(sizes)[None, :, None]
+    assert np.array_equal(
+        totals, np.broadcast_to(expected_totals, totals.shape)
+    ), "Incorrect gene-copy totals"
+
+    # Independently recompute H and A from the returned allele counts.
+    frequencies = histories / (2 * np.asarray(sizes)[None, :, None, None])
+    calculated_H = (1 - (frequencies ** 2).sum(axis=3)).mean(axis=2)
+    calculated_A = (histories > 0).sum(axis=(2, 3))
+
+    assert np.allclose(H_new, calculated_H), "Candidate H does not match history"
+    assert np.array_equal(A_new, calculated_A), "Candidate A does not match history"
+
+    def compare_means(a, b):
+        """Compare independent replicate means using their combined SE."""
+        ma, mb = a.mean(axis=0), b.mean(axis=0)
+        sea = a.std(axis=0, ddof=1) / np.sqrt(a.shape[0])
+        seb = b.std(axis=0, ddof=1) / np.sqrt(b.shape[0])
+        z = (mb - ma) / np.maximum(np.sqrt(sea**2 + seb**2), 1e-12)
+        return z
+
+    z_H = compare_means(H_ref, H_new)
+    z_A = compare_means(A_ref, A_new)
+
+    max_z_H = float(np.max(np.abs(z_H[1:])))
+    max_z_A = float(np.max(np.abs(z_A[1:])))
+
+    assert max_z_H < 4.0, f"H mean comparison failed: max |z|={max_z_H:.2f}"
+    assert max_z_A < 4.0, f"A mean comparison failed: max |z|={max_z_A:.2f}"
+
+    # Check theoretical neutral heterozygosity decay for both implementations.
+    theory = H_ref.mean(axis=0)[0] * np.cumprod(
+        [1.0] + [1 - 1 / (2 * n) for n in sizes[1:]]
+    )
+
+    def theory_z(H):
+        mean = H.mean(axis=0)
+        se = H.std(axis=0, ddof=1) / np.sqrt(H.shape[0])
+        return (mean[1:] - theory[1:]) / np.maximum(se[1:], 1e-12)
+
+    theory_ref_z = theory_z(H_ref)
+    theory_new_z = theory_z(H_new)
+
+    max_theory_ref_z = float(np.max(np.abs(theory_ref_z)))
+    max_theory_new_z = float(np.max(np.abs(theory_new_z)))
+
+    assert max_theory_ref_z < 4.0, "Reference failed theoretical H check"
+    assert max_theory_new_z < 4.0, "Candidate failed theoretical H check"
+
+    # Report variance ratios at every generation; do not impose a threshold yet.
+    var_H_ratio = (
+        H_new.var(axis=0, ddof=1) /
+        np.maximum(H_ref.var(axis=0, ddof=1), 1e-15)
+    )
+    var_A_ratio = (
+        A_new.var(axis=0, ddof=1) /
+        np.maximum(A_ref.var(axis=0, ddof=1), 1e-15)
+    )
+
+    result = {
+        "passed": True,
+        "replicates": R,
+        "workload": {"N": N, "L": L, "k": k, "G": G},
+        "max_abs_z": {
+            "H_mean": max_z_H,
+            "A_mean": max_z_A,
+            "H_theory_reference": max_theory_ref_z,
+            "H_theory_candidate": max_theory_new_z
+        },
+        "variance_ratio": {
+            "H_by_generation": var_H_ratio.tolist(),
+            "A_by_generation": var_A_ratio.tolist()
+        }
+    }
+
+    print("PASS statistical comparison: mean H and A")
+    print("PASS theoretical heterozygosity checks")
+    print("PASS allele-count totals and history consistency")
+    print(f"Maximum |z|: H={max_z_H:.2f}, A={max_z_A:.2f}")
+    print(f"Final-generation H variance ratio: {var_H_ratio[-1]:.3f}")
+    print(f"Final-generation A variance ratio: {var_A_ratio[-1]:.3f}")
+
+    benchmark = benchmark_statistical(ref, new)
+    result["benchmark"] = benchmark
+    result["speedup_vs_baseline"] = benchmark["speedup_vs_baseline"]
+
+    print(
+        f"Benchmark speedup: "
+        f"{result['speedup_vs_baseline']:.3f}x"
+    )
+
+    return result
+
+
 def verify(path):
     ref, new = load("ref"), load("new")
     before = {n: getattr(new, n) for n in PROTECTED}
@@ -100,9 +291,27 @@ def verify(path):
 
     return {"passed": True, **benchmark(ref, new)}
 
+
 if __name__ == "__main__":
 
-    if len(sys.argv) == 3 and sys.argv[1] == "--worker":
+    if len(sys.argv) == 3 and sys.argv[1] == "--stat-worker":
+        try:
+            result = verify_statistical(sys.argv[2])
+        except Exception as e:
+            result = {
+                "passed": False,
+                "reason": repr(e)
+            }
+
+        if result["passed"]:
+            folder = PROJECT_ROOT / "outputs" / "benchmarks"
+            folder.mkdir(parents=True, exist_ok=True)
+            out = folder / (Path(sys.argv[2]).stem + "_statistical.json")
+            out.write_text(json.dumps(result), encoding="utf-8")
+
+        print("RESULT " + json.dumps(result))
+
+    elif len(sys.argv) == 3 and sys.argv[1] == "--worker":
         try:
             result = verify(sys.argv[2])
         except Exception as e:
