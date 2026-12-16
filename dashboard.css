@@ -31,3 +31,25 @@ table {
 .plot-container {
     min-height: 300px;
 }
+
+/* Size each row and card to its content instead of stretching to equal heights */
+.bslib-grid.html-fill-item {
+    grid-template-rows: none !important;
+    grid-auto-rows: max-content !important;
+}
+
+.bslib-card.cell[data-full-screen="false"] {
+    height: auto !important;
+}
+
+/* Chart height: lower this number for shorter charts */
+.bslib-card[data-full-screen="false"] .shiny-plot-output {
+    height: 300px !important;
+    flex: 0 0 auto !important;
+}
+
+/* Long history table scrolls instead of growing */
+.bslib-card[data-full-screen="false"] shiny-data-frame {
+    max-height: 400px;
+    overflow: auto;
+}

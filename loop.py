@@ -1,4 +1,3 @@
-
 """AI-assisted optimization loop: proposer -> critic -> verifier."""
 
 import json
@@ -421,7 +420,7 @@ def run(stage="numpy", target=None, max_attempts=None):
     )
 
     status.finish(
-        final_state,
+        last_decision,
         {
             "last_decision": last_decision,
             "last_result": last_result,

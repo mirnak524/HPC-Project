@@ -20,7 +20,7 @@ def server(input: Inputs, output: Outputs, session: Session) -> None:
 
     import status
 
-    ROOT = Path.cwd()
+    ROOT = status.PATH.parent.parent
     LOG = ROOT / "experiments" / "log.jsonl"
     HISTORY = ROOT / "experiments" / "history.jsonl"
     BENCH = ROOT / "outputs" / "benchmarks"
@@ -102,7 +102,9 @@ def server(input: Inputs, output: Outputs, session: Session) -> None:
     def is_accepted_record(record):
         decision = str(record.get("decision", "")).upper()
 
-        if record.get("_source") == "history":
+        experiment_id = record.get("experiment_id")
+
+        if experiment_id and (ACCEPTED_DIR / f"{experiment_id}.py").exists():
             return True
 
         if decision.startswith("ACCEPTED"):
@@ -125,7 +127,7 @@ def server(input: Inputs, output: Outputs, session: Session) -> None:
         if is_accepted_record(record):
             return "Accepted"
 
-        if "PROVISIONAL" in decision:
+        if "PROVISIONAL" in decision or "PENDING_REPEATED" in decision:
             return "Provisional"
 
         if decision in ("ERROR", "API_ERROR"):
@@ -187,7 +189,7 @@ def server(input: Inputs, output: Outputs, session: Session) -> None:
         return status.read()
 
 
-    @reactive.poll(lambda: mtime(HISTORY, LOG), 2)
+    @reactive.poll(lambda: mtime(HISTORY, LOG, ACCEPTED_DIR), 2)
     def records():
         return all_records()
 
@@ -249,6 +251,10 @@ def server(input: Inputs, output: Outputs, session: Session) -> None:
     @render.ui
     def current():
         d = live()
+
+        # Re-render every second so elapsed timers keep moving
+        if live().get("state") == "Running":
+            reactive.invalidate_later(1)
 
         loop_state = display_value(
             d.get("loop_state", d.get("state", "Waiting"))
@@ -357,6 +363,13 @@ def server(input: Inputs, output: Outputs, session: Session) -> None:
     @render.ui
     def agents():
         info = live().get("agents", {})
+
+        # Re-render every second so elapsed timers keep moving
+        if any(
+            a.get("state") == "Running"
+            for a in live().get("agents", {}).values()
+        ):
+            reactive.invalidate_later(1)
         cards = []
 
         for name in status.AGENTS:
@@ -656,20 +669,24 @@ def server(input: Inputs, output: Outputs, session: Session) -> None:
             except (KeyError, TypeError, ValueError):
                 continue
 
-            names.append(name)
-            values.append(value)
-
             if name in accepted:
-                groups.append("Accepted")
+                group = "Accepted"
             else:
                 related = [
                     record for record in records()
                     if str(record.get("experiment_id")) == name
                 ]
-
-                groups.append(
+                group = (
                     decision_group(related[-1]) if related else "Unclassified"
                 )
+
+            # Only chart successful runs
+            if group not in ("Accepted", "Provisional"):
+                continue
+
+            names.append(name)
+            values.append(value)
+            groups.append(group)
 
         req(values)
 
@@ -724,7 +741,7 @@ def server(input: Inputs, output: Outputs, session: Session) -> None:
             padding=3
         )
 
-        ax.set_title("Historical benchmark results")
+        ax.set_title("Successful benchmark results")
         ax.set_ylabel("Speedup versus original baseline")
         ax.set_xlabel("Candidate")
         ax.tick_params(axis="x", rotation=35)
@@ -739,24 +756,10 @@ def server(input: Inputs, output: Outputs, session: Session) -> None:
                 (0, 0), 1, 1,
                 color=colors["Provisional"],
                 label="Provisional"
-            ),
-            plt.Rectangle(
-                (0, 0), 1, 1,
-                color=colors["Rejected"],
-                label="Rejected"
-            ),
-            plt.Rectangle(
-                (0, 0), 1, 1,
-                color=colors["Below threshold"],
-                label="Below threshold"
-            ),
-            plt.Rectangle(
-                (0, 0), 1, 1,
-                color="0.7",
-                label="Unclassified"
             )
         ]
 
+        handles += ax.get_legend_handles_labels()[0]
         ax.legend(handles=handles, loc="best")
         fig.tight_layout()
 
