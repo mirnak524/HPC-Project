@@ -7,7 +7,7 @@
     "minimum_speedup": 1.02,
     "target_speedup": 1.10,
     "benchmark_repetitions": 5,
-    "max_proposals_per_stage": 10,
+    "max_proposals_per_stage": 8,
     "max_repair_attempts": 1
   },
   "verification": {
@@ -36,11 +36,13 @@
       ]
     },
     "numba": {
-      "enabled": false,
+      "enabled": true,
       "gate": "exact",
       "allowed_techniques": [
         "Numba compilation",
-        "compiled loops"
+        "compiled loops",
+        "parallel execution with prange",
+        "thread-count tuning"
       ]
     },
     "gpu": {

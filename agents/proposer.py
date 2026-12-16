@@ -1,11 +1,12 @@
 """
 Optimization Proposer
 
-Sends baseline code, profiling results, and experiment history to Gemini. 
-Receives an optimized proposal containing a hypothesis, a summary of the 
-proposed change, and replacement code for specific functions
-"""
+Sends baseline code, accepted implementations, profiling results,
+and experiment history to Gemini.
 
+Receives one optimization proposal with a hypothesis, summary,
+and candidate code.
+"""
 
 import json
 from pathlib import Path
@@ -15,77 +16,110 @@ from .llm import ask
 
 ROOT = Path(__file__).resolve().parent.parent
 
+PROTECTED = (
+    "check_philox", "check_exact", "check_selection",
+    "validate", "gate", "gate_H", "mean_se",
+    "time_config", "make_counts", "run_reps",
+    "bottleneck_sizes", "GOLDEN", "STAGES"
+)
+
+
 class Proposal(BaseModel):
     hypothesis: str
     change_summary: str
     predicted_speedup: float = Field(gt=0)
     new_code: str
 
+
 SYSTEM = """
 You are an optimization proposer for a scientific Wright-Fisher
 population genetics simulation written in Python and NumPy.
 
-Your task is to propose exactly ONE code optimization.
+Propose exactly ONE focused optimization per request.
 
-General rules:
-- Follow the requirements of the specified optimization stage.
-- Preserve scientific assumptions unless the stage explicitly permits
-  a specialized implementation with clearly stated restrictions.
-- Do not modify validation or benchmark code.
-- Do not repeat rejected ideas from experiment history.
-- Explain the technical reason the change may improve performance.
-- Do not claim a speedup without a technical reason.
+GENERAL RULES:
+- Follow the specified optimization stage.
+- Preserve scientific assumptions and model behavior.
+- Do not modify validation, benchmarking, or protected functions.
+- Do not repeat failed approaches from experiment history.
+- Use measured profiling results to justify the target.
+- Explain why the proposed change may improve performance.
+- Do not invent measured speedups.
+- Prefer focused changes with a measurable hypothesis.
 
-For the numpy stage:
-- Only modify functions belonging to the specified target.
-- Examine the complete baseline and profiling results before proposing
-  an optimization.
-- Use measured profiling data to justify why the target is worth optimizing.
-- Review all previous experiments, including their actual measured
-  speedups and rejection reasons.
-- Do not repeat an approach that has already failed, even if the
-  implementation details differ only slightly.
-- Consider alternative NumPy operations and data representations
-  where they preserve the existing scientific behavior.
-- Avoid assuming that fewer allocations or fewer lines of code
-  automatically means better performance.
-- Consider memory traffic, temporary arrays, broadcasting overhead,
-  indexing costs, and computational complexity.
-- Prefer one focused change with a measurable performance hypothesis.
-- Preserve all function signatures.
-- Preserve the RNG counter layout and random-number semantics.
-- Preserve existing timer keys.
-- Preserve bit-identical outputs.
-- Return only replacement functions in new_code.
+NUMPY RULES:
+- Modify only the specified target function.
+- Preserve its signature and exact outputs.
+- Preserve RNG behavior and timer keys.
+- Return only the replacement function.
 
-For the algorithmic stage:
-- Create a standalone neutral-only simulation implementation.
-- Do not replace or modify baseline.py.
-- Define the function:
-  simulate_neutral_counts(sizes, counts, rep, exp)
+ALGORITHMIC RULES:
+- Create a standalone neutral-only simulation.
+- Define simulate_neutral_counts(sizes, counts, rep, exp).
 - Return H, A, history.
-- H must have shape (G+1,).
-- A must have shape (G+1,).
+- H and A must have shape (G+1,).
 - history must have shape (G+1, L, k).
-- Preserve the total number of gene copies at every locus.
-- Use multinomial sampling to evolve allele counts.
-- Each locus must evolve independently.
+- Preserve gene-copy totals.
+- Use multinomial sampling.
+- Evolve each locus independently.
 - Do not simulate individual genotypes.
 - Do not implement selection, recombination, mutation, or
   individual-level management.
-- Include all imports needed by the standalone implementation.
-- Return a complete Python module in new_code.
-- Do not copy an existing implementation supplied as a reference.
-- The implementation must be compatible with statistical verification,
-  not exact golden-output comparison.
+- Return a complete standalone Python module.
+
+NUMBA RULES:
+- The supplied accepted Numba implementation is the starting point.
+- Preserve all accepted optimizations.
+- Propose exactly ONE additional optimization.
+- Do not modify protected functions or constants.
+- Do not redefine protected names, even if copying their original
+  implementation would appear harmless.
+- Do not copy the complete baseline module.
+- Do not replace the accepted implementation with baseline code.
+- Preserve function signatures, RNG semantics, and timer keys.
+- Preserve exact scientific outputs.
+- Preserve original NumPy floating-point operation order.
+- Do not use fastmath.
+- Use @njit(cache=False) for every Numba function.
+- Parallel loops must be race-free.
+- Do not introduce a neutral-only algorithmic path.
+- Include all required imports.
+- Return a cumulative overlay containing:
+    1. The accepted Numba helper functions that are still needed.
+    2. The accepted replacement stats() function.
+    3. Any new helper functions.
+    4. Any functions being replaced by this proposal.
+- Include only imports and functions/constants needed for the overlay.
+- Do not include any protected definitions.
+- Do not include unchanged baseline functions.
+- If replacing simulate(), include its complete replacement body.
+- The candidate must retain the accepted Numba statistics optimization
+  even when the new change targets another part of the simulation.
+- Explain the expected performance benefit and any relevant overhead.
 """
+
 
 def propose(stage="numpy", target=None):
 
     baseline = (ROOT / "baseline.py").read_text(encoding="utf-8")
+
     profile = (ROOT / "outputs" / "profile.csv").read_text(
         encoding="utf-8"
     )
+
+    accepted_code = ""
+
+    if stage == "numba":
+        accepted_path = (
+            ROOT / "experiments" / "accepted" / "numba_012.py"
+        )
+
+        if not accepted_path.exists():
+            raise FileNotFoundError(
+                f"Accepted Numba implementation not found: {accepted_path}"
+            )
+
+        accepted_code = accepted_path.read_text(encoding="utf-8")
 
     history_files = [
         ROOT / "experiments" / "history.jsonl",
@@ -112,31 +146,117 @@ def propose(stage="numpy", target=None):
         raise ValueError(f"Stage '{stage}' is disabled.")
 
     if stage == "numpy":
+
         stage_instructions = """
-You are optimizing the statistics component of an existing
-individual-based Wright-Fisher simulation using NumPy.
+You are optimizing the stats() function of the individual-based
+Wright-Fisher simulation using NumPy.
 
-The specified target is the baseline function stats().
+Propose exactly ONE focused change to stats().
 
-Study the complete stats() implementation, its callers,
-profiling data, and previous experiment history.
-
-Your task is to propose exactly ONE focused optimization
-to stats().
-
-You must:
+Requirements:
+- Study the complete baseline stats() implementation.
+- Use the profiling results and experiment history.
 - Modify only stats().
 - Preserve its function signature.
-- Preserve exact outputs, including H, A, and Q.
+- Preserve exact H, A, and Q outputs.
 - Preserve all scientific behavior.
 - Do not modify RNG behavior or unrelated functions.
-- Review previous experiments and avoid repeating failed approaches.
-- Explain the technical reason your proposed change may be faster.
-- Consider memory allocations, temporary arrays, memory traffic,
-  indexing costs, and computational complexity.
-- Do not assume fewer lines of code means better performance.
+- Avoid previously failed approaches.
+- Consider memory traffic, allocations, indexing, and complexity.
+- Return only the replacement stats() function.
+"""
 
-Return only the replacement stats() function.
+    elif stage == "numba":
+
+        stage_instructions = f"""
+You are continuing the accepted Numba optimization sequence.
+
+CURRENT ACCEPTED IMPLEMENTATION:
+The following implementation is the authoritative starting point.
+It has passed repeated exact verification and must be preserved.
+
+{accepted_code}
+
+YOUR TASK:
+Propose exactly ONE additional optimization on top of this
+accepted implementation.
+
+CUMULATIVE REQUIREMENTS:
+- Retain the accepted _compute_allele_counts helper.
+- Retain the accepted stats() replacement.
+- Retain any other accepted Numba changes.
+- Add your new optimization without undoing accepted changes.
+- If your new optimization replaces an existing function, provide
+  that function's complete replacement implementation.
+- Include every helper required by the cumulative implementation.
+- Return a minimal cumulative overlay, not a complete simulation file.
+
+PROTECTED NAMES:
+{", ".join(PROTECTED)}
+
+Never define, assign, or replace any of these names in new_code.
+
+IMPORTANT OUTPUT FORMAT:
+new_code must contain only:
+- Required imports.
+- Accepted Numba helper functions needed by the candidate.
+- Accepted replacement stats() function.
+- New helper functions.
+- Complete replacement functions for the new optimization.
+
+Do NOT include:
+- check_philox()
+- check_exact()
+- check_selection()
+- validate()
+- gate()
+- gate_H()
+- mean_se()
+- time_config()
+- make_counts()
+- run_reps()
+- bottleneck_sizes()
+- GOLDEN
+- STAGES
+- Any other unchanged baseline functions.
+
+Do not copy baseline.py or the complete accepted file.
+
+REVIEW BEFORE RESPONDING:
+1. Confirm stats() still uses the accepted Numba implementation.
+2. Confirm all required helper functions are included.
+3. Confirm no protected names are defined or assigned.
+4. Confirm the candidate is cumulative.
+5. Confirm only one new optimization is proposed.
+6. Confirm exact scientific behavior is preserved.
+
+Return the cumulative overlay in new_code.
+"""
+
+    elif stage == "algorithmic":
+
+        stage_instructions = """
+Create a standalone neutral-only simulation implementation.
+
+Define:
+simulate_neutral_counts(sizes, counts, rep, exp)
+
+Return H, A, history.
+
+Requirements:
+- H shape: (G+1,)
+- A shape: (G+1,)
+- history shape: (G+1, L, k)
+- Preserve gene-copy totals.
+- Use multinomial sampling to evolve allele counts.
+- Evolve each locus independently.
+- Do not simulate individual genotypes.
+- Do not implement selection, recombination, mutation, or
+  individual-level management.
+- Include all imports.
+- Return a complete standalone Python module.
+- The implementation must be compatible with statistical
+  verification, not exact golden-output comparison.
 """
 
     else:
@@ -144,7 +264,9 @@ Return only the replacement stats() function.
 
     prompt = f"""
 CURRENT STAGE: {stage}
-TARGET CONSTRAINT: {target if target else "Choose the most promising profiled component yourself."}
+
+TARGET:
+{target if target else "Choose the most promising profiled component."}
 
 STAGE INSTRUCTIONS:
 {stage_instructions}
@@ -155,7 +277,7 @@ ALLOWED TECHNIQUES:
 VALIDATION GATE:
 {stage_config['gate']}
 
-BASELINE SOURCE:
+IMMUTABLE BASELINE SOURCE:
 {baseline}
 
 PROFILE:
@@ -165,6 +287,7 @@ EXPERIMENT HISTORY:
 {history}
 
 Return exactly one optimization proposal.
+Follow the required new_code format precisely.
 """
 
     proposal, usage = ask(SYSTEM, prompt, Proposal)

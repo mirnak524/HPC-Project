@@ -1,6 +1,9 @@
 ---
 title: "Bottleneck optimization"
-format: dashboard
+format:
+  dashboard:
+    scrolling: true
+    css: dashboard.css
 server: shiny
 ---
 
@@ -11,29 +14,170 @@ from pathlib import Path
 
 import matplotlib.pyplot as plt
 import pandas as pd
-from shiny import reactive, render, ui, req, App
+from shiny import reactive, render, ui, req
 
 import status
 
-ROOT = Path.cwd()  # keep this file in the project root
+ROOT = Path.cwd()
 LOG = ROOT / "experiments" / "log.jsonl"
 HISTORY = ROOT / "experiments" / "history.jsonl"
-COLUMNS = ["id", "target", "decision", "correct", "speedup"]
+BENCH = ROOT / "outputs" / "benchmarks"
+ACCEPTED_DIR = ROOT / "experiments" / "accepted"
+CONFIG_PATH = ROOT / "config.json"
+
+COLUMNS = [
+    "id", "stage", "target", "decision", "correctness", "speedup"
+]
 
 
 def mtime(*paths):
-    return tuple(p.stat().st_mtime_ns if p.exists() else 0 for p in paths)
+    return tuple(
+        p.stat().st_mtime_ns if p.exists() else 0
+        for p in paths
+    )
 
 
 def read_jsonl(path):
     rows = []
+
     if path.exists():
         for line in path.read_text(encoding="utf-8").splitlines():
             try:
-                rows.append(json.loads(line))
-            except ValueError:  # blank or half-written line
-                pass
+                value = json.loads(line)
+                if isinstance(value, dict):
+                    rows.append(value)
+            except ValueError:
+                continue
+
     return rows
+
+
+def all_records():
+    result = []
+
+    for source, path in (("history", HISTORY), ("log", LOG)):
+        for record in read_jsonl(path):
+            item = dict(record)
+            item["_source"] = source
+            result.append(item)
+
+    return result
+
+
+def record_speedup(record):
+    verification = record.get("verification") or {}
+
+    values = (
+        record.get("measured_speedup"),
+        record.get("speedup_vs_baseline"),
+        verification.get("speedup_vs_baseline"),
+        verification.get("speedup_vs_accepted_numba_001"),
+        verification.get("speedup_vs_accepted")
+    )
+
+    for value in values:
+        if value is not None:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                pass
+
+    return None
+
+
+def correctness_label(record):
+    verification = record.get("verification") or record.get("correctness") or {}
+
+    if verification.get("passed") is True:
+        return "Pass"
+
+    if verification.get("passed") is False:
+        return "Fail"
+
+    return "Not run"
+
+
+def is_accepted_record(record):
+    decision = str(record.get("decision", "")).upper()
+
+    if record.get("_source") == "history":
+        return True
+
+    if decision.startswith("ACCEPTED"):
+        return True
+
+    candidate = record.get("candidate_file")
+
+    if candidate:
+        path = ROOT / str(candidate).replace("\\", "/")
+
+        if path.exists() and ACCEPTED_DIR in path.parents:
+            return True
+
+    return False
+
+
+def decision_group(record):
+    decision = str(record.get("decision", "")).upper()
+
+    if is_accepted_record(record):
+        return "Accepted"
+
+    if "PROVISIONAL" in decision:
+        return "Provisional"
+
+    if decision in ("ERROR", "API_ERROR"):
+        return "Error"
+
+    if decision.startswith("REJECTED") or decision.startswith("CRITIC_"):
+        return "Rejected"
+
+    if "BELOW_THRESHOLD" in decision:
+        return "Below threshold"
+
+    return "Other"
+
+
+def row(record):
+    return [
+        record.get("experiment_id"),
+        record.get("stage"),
+        record.get("target"),
+        record.get("decision"),
+        correctness_label(record),
+        record_speedup(record)
+    ]
+
+
+def format_speedup(value):
+    if value is None:
+        return "—"
+
+    try:
+        return f"{float(value):.3f}x"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def display_value(value):
+    if value is None or value == "":
+        return "—"
+    return str(value)
+
+
+def state_color(state):
+    state = str(state).lower()
+
+    if state == "completed":
+        return "#198754"
+
+    if state in ("failed", "error"):
+        return "#dc3545"
+
+    if state == "running":
+        return "#0d6efd"
+
+    return "#6c757d"
 
 
 @reactive.poll(lambda: mtime(status.PATH), 1)
@@ -43,156 +187,614 @@ def live():
 
 @reactive.poll(lambda: mtime(HISTORY, LOG), 2)
 def records():
-    return read_jsonl(HISTORY) + read_jsonl(LOG)
+    return all_records()
 
 
-def row(r):
-    check = r.get("verification") or r.get("correctness") or {}
-    return [r.get("experiment_id"), r.get("target"), r.get("decision"),
-            {True: "Pass", False: "Fail"}.get(check.get("passed"), "Not run"),
-            check.get("speedup_vs_baseline", r.get("speedup_vs_baseline"))]
-```
-
-# Status
-
-```{python}
-#| title: Agents
-@render.text
-def current():
-    return f"Experiment: {live().get('experiment', 'none yet')}"
-
-@render.table
-def agents():
-    reactive.invalidate_later(1)  # keeps the timer moving
-    info = live().get("agents", {})
-    rows = []
-    for name in status.AGENTS:
-        a = info.get(name, {})
-        since = a.get("since")
-        rows.append({
-            "Agent": name,
-            "State": a.get("state", "Waiting"),
-            "For": f"{time.time() - since:.0f} s" if a.get("state") == "Running" else "",
-            "Detail": a.get("detail", ""),
-        })
-    return pd.DataFrame(rows)
-```
-
-# Proposals
-
-## Row
-
-```{python}
-#| title: History (select a row for details)
-@render.data_frame
-def proposals():
-    df = pd.DataFrame([row(r) for r in records()], columns=COLUMNS)
-    df["speedup"] = pd.to_numeric(df["speedup"], errors="coerce").round(3)
-    return render.DataGrid(df, selection_mode="row", filters=True, width="100%")
-```
-
-## Row
-
-```{python}
-#| title: Details
-@render.ui
-def details():
-    picked = proposals.data_view(selected=True)
-    if picked.empty:
-        return ui.p("No proposal selected.")
-    r = records()[picked.index[0]]
-    parts = []
-    for label, key in (("Hypothesis", "hypothesis"), ("Change", "change_summary"),
-                       ("Reason", "reason"), ("Critic", "critic")):
-        if r.get(key):
-            value = r[key]
-            text = json.dumps(value, indent=2) if isinstance(value, dict) else value
-            parts += [ui.h5(label), ui.p(text)]
-    name = r.get("candidate_file")
-    if name:
-        path = ROOT / name.replace("\\", "/")
-        if path.is_file():
-            parts += [ui.h5("Code"), ui.pre(path.read_text(encoding="utf-8"))]
-    return ui.div(*parts)
-```
-
-# Graphs
-
-```{python}
-BENCH = ROOT / "outputs" / "benchmarks"
-
-
-@reactive.poll(lambda: mtime(*sorted(BENCH.glob("*.json"))), 2)
+@reactive.poll(
+    lambda: mtime(*([BENCH] + sorted(BENCH.glob("*.json")))),
+    2
+)
 def benches():
     found = {}
-    for path in sorted(BENCH.glob("*.json"), key=lambda p: p.stat().st_mtime):
+
+    if not BENCH.exists():
+        return found
+
+    for path in sorted(
+        BENCH.glob("*.json"),
+        key=lambda p: p.stat().st_mtime
+    ):
         try:
-            found[path.stem] = json.loads(path.read_text(encoding="utf-8"))
-        except ValueError:  # still being written
-            pass
+            data = json.loads(path.read_text(encoding="utf-8"))
+
+            if isinstance(data, dict) and "speedup_vs_baseline" in data:
+                found[path.stem] = data
+
+        except (ValueError, OSError):
+            continue
+
     return found
+
+
+def accepted_benchmark_names():
+    accepted = set()
+
+    for record in records():
+        if is_accepted_record(record):
+            experiment_id = record.get("experiment_id")
+
+            if experiment_id:
+                accepted.add(str(experiment_id))
+
+    if ACCEPTED_DIR.exists():
+        for path in ACCEPTED_DIR.glob("*.py"):
+            accepted.add(path.stem)
+
+    return accepted
 
 
 def chosen():
     data = benches()
-    req(data, input.pick() in data)
-    return data[input.pick()]
+    selected = input.pick()
+
+    req(data)
+    req(selected in data)
+
+    return data[selected]
 ```
 
-## Row {height=12%}
+# Live status
+
+## Current optimization run
 
 ```{python}
+#| title: Run summary
+
+@render.ui
+def current():
+    d = live()
+
+    loop_state = display_value(
+        d.get("loop_state", d.get("state", "Waiting"))
+    )
+
+    experiment = display_value(d.get("experiment"))
+    stage = display_value(d.get("stage"))
+    target = display_value(d.get("target"))
+    decision = display_value(d.get("decision", "Pending"))
+    speedup = format_speedup(d.get("speedup"))
+
+    attempt = d.get("attempt")
+    total = d.get("total_attempts")
+
+    attempt_text = (
+        f"Attempt {attempt} of {total}"
+        if attempt is not None and total is not None
+        else "No attempt information"
+    )
+
+    started = d.get("started_at")
+    elapsed = ""
+
+    if started and d.get("state") == "Running":
+        elapsed = f"{time.time() - started:.0f} seconds"
+
+    detail = d.get("detail", d.get("message", ""))
+
+    def summary_card(label, value, subtitle=""):
+        return ui.div(
+            ui.div(
+                label,
+                style=(
+                    "font-size: 0.85rem; color: #777; "
+                    "margin-bottom: 6px;"
+                )
+            ),
+            ui.div(
+                value,
+                style=(
+                    "font-size: 1rem; font-weight: 600; "
+                    "overflow-wrap: anywhere;"
+                )
+            ),
+            ui.div(
+                subtitle,
+                style="font-size: 0.8rem; color: #777; margin-top: 5px;"
+            ),
+            style=(
+                "border: 1px solid var(--bs-border-color); "
+                "border-radius: 9px; padding: 10px; "
+                "min-width: 0; height: 100%;"
+            )
+        )
+
+    return ui.div(
+        ui.div(
+            summary_card(
+                "Loop status",
+                loop_state,
+                elapsed
+            ),
+            summary_card(
+                "Experiment",
+                experiment,
+                f"{stage} · {attempt_text}"
+            ),
+            summary_card(
+                "Latest decision",
+                decision,
+                target
+            ),
+            summary_card(
+                "Latest speedup",
+                speedup,
+                "Compared with the applicable reference"
+            ),
+            style=(
+                "display: grid; "
+                "grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); "
+                "gap: 12px; margin-bottom: 14px;"
+            )
+        ),
+        ui.div(
+            ui.div(
+                "Latest run details",
+                style="font-weight: 600; margin-bottom: 5px;"
+            ),
+            ui.div(
+                detail if detail else "No additional details.",
+                style=(
+                    "color: var(--bs-secondary-color); "
+                    "white-space: normal; overflow-wrap: anywhere;"
+                )
+            ),
+            style=(
+                "padding: 12px 14px; "
+                "background: var(--bs-tertiary-bg); "
+                "border-radius: 8px;"
+            )
+        )
+    )
+```
+
+## Agent activity
+
+```{python}
+#| title: Agent activity
+
+@render.ui
+def agents():
+    info = live().get("agents", {})
+    cards = []
+
+    for name in status.AGENTS:
+        agent = info.get(name, {})
+        state = agent.get("state", "Waiting")
+        detail = agent.get("detail", "")
+
+        since = agent.get("since")
+        elapsed = ""
+
+        if state == "Running" and since:
+            elapsed = f"{time.time() - since:.0f} seconds"
+
+        color = state_color(state)
+
+        cards.append(
+            ui.div(
+                ui.div(
+                    ui.span(
+                        name,
+                        style="font-weight: 600; font-size: 1rem;"
+                    ),
+                    ui.span(
+                        state,
+                        style=(
+                            f"color: {color}; font-weight: 600; "
+                            "font-size: 0.85rem;"
+                        )
+                    ),
+                    style=(
+                        "display: flex; justify-content: space-between; "
+                        "align-items: center; gap: 10px; "
+                        "margin-bottom: 8px;"
+                    )
+                ),
+                ui.div(
+                    elapsed,
+                    style=(
+                        "font-size: 0.8rem; color: #777; "
+                        "margin-bottom: 7px;"
+                    )
+                ),
+                ui.div(
+                    detail if detail else "No activity reported.",
+                    style=(
+                        "font-size: 0.9rem; white-space: normal; "
+                        "overflow-wrap: anywhere; line-height: 1.5;"
+                    )
+                ),
+                style=(
+                    "border: 1px solid var(--bs-border-color); "
+                    "border-radius: 9px; padding: 10px; "
+                    "min-width: 0;"
+                )
+            )
+        )
+
+    return ui.div(
+        *cards,
+        style=(
+            "display: grid; "
+            "grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); "
+            "gap: 12px;"
+        )
+    )
+```
+
+## Optimization outcomes
+
+```{python}
+#| title: Experiment outcomes
+
+@render.table
+def decision_counts():
+    data = records()
+
+    labels = [
+        "Accepted",
+        "Provisional",
+        "Rejected",
+        "Below threshold",
+        "Error",
+        "Other"
+    ]
+
+    counts = {label: 0 for label in labels}
+
+    for record in data:
+        group = decision_group(record)
+        counts[group] = counts.get(group, 0) + 1
+
+    return pd.DataFrame([
+        {"Outcome": label, "Experiments": counts[label]}
+        for label in labels
+    ])
+```
+
+## Proposal history
+
+```{python}
+#| title: Experiment history (select a row for details)
+
+@render.data_frame
+def proposals():
+    data = records()
+
+    df = pd.DataFrame(
+        [row(record) for record in data],
+        columns=COLUMNS
+    )
+
+    df["speedup"] = pd.to_numeric(
+        df["speedup"],
+        errors="coerce"
+    ).round(3)
+
+    return render.DataGrid(
+        df,
+        selection_mode="row",
+        filters=True,
+        width="100%"
+    )
+
+
+@render.ui
+def details():
+    selected = proposals.data_view(selected=True)
+
+    if selected.empty:
+        return ui.p("Select an experiment row to inspect its proposal.")
+
+    selected_id = str(selected.iloc[0]["id"])
+
+    matching = [
+        record for record in records()
+        if str(record.get("experiment_id")) == selected_id
+    ]
+
+    if not matching:
+        return ui.p("The selected experiment is no longer in the log.")
+
+    record = matching[-1]
+
+    parts = [
+        ui.h4(str(record.get("experiment_id", "Experiment"))),
+        ui.p(f"Outcome: {decision_group(record)}"),
+        ui.p(f"Stage: {record.get('stage', '—')}"),
+        ui.p(f"Target: {record.get('target', '—')}")
+    ]
+
+    for label, key in (
+        ("Hypothesis", "hypothesis"),
+        ("Change summary", "change_summary"),
+        ("Reason", "reason"),
+        ("Critic review", "critic")
+    ):
+        value = record.get(key)
+
+        if value:
+            if isinstance(value, (dict, list)):
+                value = json.dumps(value, indent=2)
+
+            parts.extend([
+                ui.h5(label),
+                ui.pre(str(value))
+            ])
+
+    verification = record.get("verification")
+
+    if verification:
+        parts.extend([
+            ui.h5("Verification result"),
+            ui.pre(json.dumps(verification, indent=2))
+        ])
+
+    candidate = record.get("candidate_file")
+
+    if candidate:
+        path = ROOT / str(candidate).replace("\\", "/")
+
+        if path.is_file():
+            parts.extend([
+                ui.h5("Candidate source code"),
+                ui.pre(path.read_text(encoding="utf-8"))
+            ])
+
+    return ui.div(*parts)
+```
+
+# Benchmark comparisons
+
+## Compare original baseline with a candidate
+
+```{python}
+#| title: Select a benchmark
+
 @render.ui
 def chooser():
     names = list(benches())
+
     if not names:
-        return ui.p("No benchmarks yet. Run the verifier or loop.py.")
-    return ui.input_select("pick", "Compare baseline with", names, selected=names[-1])
+        return ui.p(
+            "No benchmark files found yet. Run the verifier or optimization loop."
+        )
+
+    selected = names[-1]
+
+    return ui.input_select(
+        "pick",
+        "Select candidate",
+        choices=names,
+        selected=selected
+    )
 ```
 
-## Row
+## Runtime comparison
 
 ```{python}
-#| title: Total runtime (bar = median, dots = each run)
+#| title: Total runtime (median and individual runs)
+
 @render.plot
 def runtime():
-    r = chosen()
-    fig, ax = plt.subplots()
-    for x, key in enumerate(("baseline_seconds", "candidate_seconds")):
-        ax.bar(x, pd.Series(r[key]).median(), color=("0.6", "C0")[x])
-        ax.plot([x] * len(r[key]), r[key], "k.")
-    ax.set_xticks([0, 1], ["Baseline", input.pick()])
-    ax.set_ylabel("seconds")
+    result = chosen()
+    selected = input.pick()
+
+    baseline = result.get("baseline_seconds", [])
+    candidate = result.get("candidate_seconds", [])
+
+    req(len(baseline) > 0)
+    req(len(candidate) > 0)
+
+    fig, ax = plt.subplots(figsize=(8, 4.5))
+
+    for x, values, label in (
+        (0, baseline, "Original baseline"),
+        (1, candidate, selected)
+    ):
+        median = pd.Series(values).median()
+
+        ax.bar(
+            x,
+            median,
+            color="0.6" if x == 0 else "C0"
+        )
+
+        ax.scatter(
+            [x] * len(values),
+            values,
+            color="black",
+            zorder=3
+        )
+
+    ax.set_xticks([0, 1], ["Original baseline", selected])
+    ax.set_ylabel("Runtime (seconds)")
+    ax.set_title("Runtime comparison")
+    fig.tight_layout()
+
     return fig
 ```
 
+## Stage-level runtime
+
 ```{python}
 #| title: Time by simulation stage
+
 @render.plot
 def stage_times():
-    r = chosen()
-    df = pd.DataFrame({"Baseline": r["baseline_stages"], input.pick(): r["stages"]})
-    ax = df.plot.barh(color=["0.6", "C0"])
+    result = chosen()
+    selected = input.pick()
+
+    baseline_stages = result.get("baseline_stages", {})
+    candidate_stages = result.get("stages", {})
+
+    common = [
+        name for name in baseline_stages
+        if name in candidate_stages
+    ]
+
+    req(common)
+
+    df = pd.DataFrame({
+        "Original baseline": [
+            baseline_stages[name] for name in common
+        ],
+        selected: [
+            candidate_stages[name] for name in common
+        ]
+    }, index=common)
+
+    ax = df.plot.barh(
+        figsize=(9, 4.5),
+        color=["0.6", "C0"]
+    )
+
     ax.invert_yaxis()
-    ax.set_xlabel("seconds (median)")
+    ax.set_xlabel("Seconds (median)")
+    ax.set_ylabel("Simulation stage")
+    ax.set_title("Stage-level runtime comparison")
+    ax.figure.tight_layout()
+
     return ax.figure
 ```
 
-## Row
+# Historical optimization results
+
+## Candidate speedups
 
 ```{python}
-#| title: Speedup of every benchmarked candidate
+#| title: Speedup of benchmarked candidates
+
 @render.plot
 def speedups():
     data = benches()
     req(data)
-    fig, ax = plt.subplots()
-    ax.plot(list(data), [r["speedup_vs_baseline"] for r in data.values()], "o")
-    ax.axhline(1.0, color="0.5", label="baseline")
-    limit = json.loads((ROOT / "config.json").read_text())["optimization"]["minimum_speedup"]
-    ax.axhline(limit, color="C3", ls="--", label="acceptance threshold")
-    ax.set_ylabel("speedup")
-    ax.tick_params(axis="x", rotation=30)
-    ax.legend()
+
+    accepted = accepted_benchmark_names()
+
+    names = []
+    values = []
+    groups = []
+
+    for name, result in data.items():
+        try:
+            value = float(result["speedup_vs_baseline"])
+        except (KeyError, TypeError, ValueError):
+            continue
+
+        names.append(name)
+        values.append(value)
+
+        if name in accepted:
+            groups.append("Accepted")
+        else:
+            related = [
+                record for record in records()
+                if str(record.get("experiment_id")) == name
+            ]
+
+            groups.append(
+                decision_group(related[-1]) if related else "Unclassified"
+            )
+
+    req(values)
+
+    fig, ax = plt.subplots(figsize=(10, 3.5))
+
+    colors = {
+        "Accepted": "C2",
+        "Provisional": "C0",
+        "Rejected": "C3",
+        "Below threshold": "C1",
+        "Error": "0.5",
+        "Other": "0.7",
+        "Unclassified": "0.7"
+    }
+
+    bar_colors = [
+        colors.get(group, "0.7")
+        for group in groups
+    ]
+
+    bars = ax.bar(names, values, color=bar_colors)
+
+    ax.axhline(
+        1.0,
+        color="0.4",
+        linestyle="-",
+        label="Original baseline (1.0x)"
+    )
+
+    try:
+        config = json.loads(
+            CONFIG_PATH.read_text(encoding="utf-8")
+        )
+
+        threshold = float(
+            config["optimization"]["minimum_speedup"]
+        )
+
+        ax.axhline(
+            threshold,
+            color="C3",
+            linestyle="--",
+            label=f"Minimum speedup threshold ({threshold:.2f}x)"
+        )
+
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+
+    ax.bar_label(
+        bars,
+        labels=[f"{value:.2f}x" for value in values],
+        padding=3
+    )
+
+    ax.set_title("Historical benchmark results")
+    ax.set_ylabel("Speedup versus original baseline")
+    ax.set_xlabel("Candidate")
+    ax.tick_params(axis="x", rotation=35)
+
+    handles = [
+        plt.Rectangle(
+            (0, 0), 1, 1,
+            color=colors["Accepted"],
+            label="Accepted"
+        ),
+        plt.Rectangle(
+            (0, 0), 1, 1,
+            color=colors["Provisional"],
+            label="Provisional"
+        ),
+        plt.Rectangle(
+            (0, 0), 1, 1,
+            color=colors["Rejected"],
+            label="Rejected"
+        ),
+        plt.Rectangle(
+            (0, 0), 1, 1,
+            color=colors["Below threshold"],
+            label="Below threshold"
+        ),
+        plt.Rectangle(
+            (0, 0), 1, 1,
+            color="0.7",
+            label="Unclassified"
+        )
+    ]
+
+    ax.legend(handles=handles, loc="best")
+    fig.tight_layout()
+
     return fig
 ```

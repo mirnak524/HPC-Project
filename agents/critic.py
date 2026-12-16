@@ -106,11 +106,59 @@ or make unsupported scientific claims.
 """
 
 
+NUMBA_RULES = """
+STAGE: NUMBA COMPILED CPU OPTIMIZATION
+
+The goal is to optimize the existing individual-based simulation
+using Numba compilation and, where appropriate, multicore CPU
+execution.
+
+Requirements:
+- Preserve the original scientific model and supported functionality.
+- Preserve function signatures and return values unless a change
+  is explicitly justified and compatible with the existing workflow.
+- Preserve Philox counter layout and random-number semantics.
+- Preserve genotype shape, dtype, and biological interpretation.
+- Preserve timer keys and measurement boundaries.
+- Preserve exact simulation outputs and golden-reference behavior.
+- Do not modify validation, benchmark, or protected functions.
+- Use Numba features in technically valid ways.
+- Ensure parallel execution, if proposed, is race-free.
+- Do not introduce changes from the neutral-only algorithmic path.
+- Consider compilation overhead separately from steady-state runtime.
+- Evaluate whether the proposed optimization addresses a measured
+  performance bottleneck.
+
+Pay particular attention to:
+- Whether the proposed operations are supported by Numba.
+- Whether compiled functions have compatible input and output types.
+- Whether parallel iterations are independent.
+- Whether random-number behavior remains unchanged.
+- Whether compilation or thread-launch overhead could outweigh
+  the expected performance benefit.
+
+Reject proposals that compromise scientific correctness,
+reproducibility, or safe parallel execution.
+
+EXACT FLOATING-POINT PRESERVATION:
+- Preserve the original NumPy floating-point calculation sequence exactly.
+- Do not replace NumPy reductions with sequential Numba accumulations.
+- Do not change division into multiplication by a reciprocal.
+- Do not change the order of arithmetic operations.
+- Do not use fastmath.
+- Integer counting operations may be compiled, but the calculation of H and Q
+  must preserve the original baseline's NumPy operations and reduction order.
+- A candidate must pass the exact golden-reference gate before benchmarking.
+"""
+
+
 def critique(proposal, baseline, profile, stage="numpy"):
     if stage == "algorithmic":
         stage_rules = ALGORITHMIC_RULES
     elif stage == "numpy":
         stage_rules = NUMPY_RULES
+    elif stage == "numba":
+        stage_rules = NUMBA_RULES
     else:
         raise ValueError(f"Unsupported critic stage: {stage}")
 
